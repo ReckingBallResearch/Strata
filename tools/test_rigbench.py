@@ -7,6 +7,8 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent / "rigbench"))
 
 from rigbench import charts, cli, config, report, runner, suites  # noqa: E402
@@ -155,6 +157,9 @@ def test_ui_guard(tmp_path):
     httpd.shutdown()
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"),
+                    reason="this computer stands in for the server, whose commands (du -sb, df -Pk, tar) are Linux's; "
+                           "the Linux job runs it")
 def test_models_scan_copy_and_run(tmp_path, monkeypatch):
     from rigbench import models
     monkeypatch.setattr(models, "LIBRARY", tmp_path / "library.json")
@@ -218,4 +223,48 @@ def test_browse_and_static(tmp_path):
             raise AssertionError("escaped the web folder")
         except urllib.error.HTTPError as e:
             assert e.code == 404
+    httpd.shutdown()
+
+
+def test_connect_parsing_and_programs():
+    from rigbench import connect
+    df = ["/dev/nvme0n1p2 1921724696 210000000 1613000000 12% /", "/dev/nvme1n1p1 3844000000 100 3800000000 1% /data",
+          "/dev/nvme0n1p1 1000000 1000 999000 1% /boot/efi"]
+    ds = connect.disks(df, "/home/sean")
+    assert [d["mount"] for d in ds] == ["/data", "/"] and ds[0]["nvme"] and ds[1]["home"]
+    assert connect.suggest_store(ds) == "/data/models"
+    assert connect.suggest_store(ds[1:]) == "~/models"
+    assert connect.explain("ssh: Could not resolve hostname x")[0] == "address"
+    assert connect.explain("user@h: Permission denied (publickey,password).")[0] == "signin"
+    info = {"gpus": [{"index": 0, "name": "NVIDIA GeForce RTX 5070 Ti"}, {"index": 1, "name": "NVIDIA GeForce RTX 5070 Ti"}],
+            "cpu": "AMD Ryzen 5 9600X 6-Core Processor", "ram_gb": 62,
+            "programs": {"vllm": "/home/s/venv/bin/vllm", "llama.cpp": None, "strata": "/home/s/.local/bin/strata"}}
+    progs = connect.programs(info)
+    assert "--tensor-parallel-size 2" in progs["vLLM"]["start"] and "{model}" in progs["vLLM"]["start"]
+    assert "--gpu 0,1" in progs["Strata"]["start"] and "llama.cpp" not in progs
+    assert connect.describe(info) == "2x RTX 5070 Ti, AMD Ryzen 5 9600X, 62 GB RAM"
+
+
+def test_askpass_and_vault():
+    import subprocess as sp
+    from rigbench import remote, vault
+    secret = "pa'ss $x\"!"
+    p = sp.run([remote.askpass_program(), "Password:"], env=remote.askpass_env(secret), capture_output=True, text=True)
+    assert p.stdout.rstrip("\r\n") == secret
+    ssh = {"host": "h", "user": "u", "port": 22, "auth": "password"}
+    assert remote.Remote(ssh).missing_secret
+    vault.put(ssh, "pw", remember=False)
+    r = remote.Remote(ssh)
+    assert r.env["RIGBENCH_PW"] == "pw" and "BatchMode=no" in r._opts()
+    assert "BatchMode=yes" in remote.Remote({"host": "h"})._opts()
+    vault.forget(ssh)
+
+
+def test_blank_settings_state(tmp_path):
+    from rigbench import ui
+    httpd, url = ui.make_server(tmp_path / "config.json", 0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    req = urllib.request.Request(url + "api/state", headers={"X-Token": ui.TOKEN})
+    state = json.loads(urllib.request.urlopen(req).read())
+    assert state["config"]["profiles"] == {} and "vault" in state
     httpd.shutdown()
